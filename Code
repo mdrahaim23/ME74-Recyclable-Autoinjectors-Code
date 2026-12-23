@@ -1,0 +1,325 @@
+// Autoinjector disassembly sequence
+// Arduino Uno + CNC Shield V3 + A4988 drivers. No computer needed.
+// X and Z = keys, Y = pull stage
+// "Close" = toward the motor, "far" = away from the motor
+//
+// Rest positions
+//   Z key: KEY_REST_MM (85 mm) out from its close end
+//   X key: X_OFFSET_MM (-2.6 mm) from Z, so 82.4 mm. X stays 2.6 mm behind Z in every move.
+//   Y (pull):       Y_START_GAP_MM (4 mm) off its FAR end plate
+// To get there, push the stages to the hard stops and HOLD green 3 s (see Buttons).
+// Every cycle ends back at rest on its own.
+//
+// Each tap runs one full cycle:
+//   1. Keys push in at one speed, from 85 mm to KEY_PUSH_TO_MM (92 mm)
+//   2. Y starts pulling close 30 mm, then KEY_OUT_DELAY_MS later the keys pull out to 85 mm,
+//      then Y moves 10 mm far (3 s after the keys start, or once the pull ends)
+//   3. Waits TAB_WAIT_MS (10 s) for the tab to be pulled
+//   4. Y returns to its rest spot, ready for the next one
+//
+// Start: green button on the X- endstop pins (D9 and GND),
+//        or type g and press Enter in the Serial Monitor (9600 baud).
+// Emergency stop: red button on the Y- endstop pins (D10 and GND), or type s.
+//        Motors stop and go loose.
+//
+// Buttons
+//   HOLD green 3 s (or type h)  All three stages must be pushed against their FAR
+//        ends (away from the motors). Everything moves to its rest spot.
+//   TAP green (or type g)       Runs the full cycle. After a red stop, it goes to
+//        rest first and then runs the cycle.
+
+// ---------------- Settings to tweak (all distances in mm) ----------------
+const float STEPS_PER_MM   = 640.0; // all drivers at 1/16 microstepping (3 jumper caps each)
+const float TRACK_MM       = 100.0; // stage stroke
+
+const float KEY_REST_MM    = 85.0;  // keys' rest spot, this far out from their close end (Z key)
+const float X_OFFSET_MM    = -2.6;  // X key offset from Z. Negative = X sits closer to its motor than Z
+const float Y_START_GAP_MM = 4.0;   // Y's rest spot, this far off its far end plate
+const unsigned long TAB_WAIT_MS = 10000;  // wait after the pull for the tab to be pulled
+const unsigned long LONG_PRESS_MS = 3000; // hold green this long = "stages are at the hard stops, go to rest"
+const float KEY_PUSH_TO_MM = 96.0;  // keys push in to this distance from their close end
+const float PULL_MM        = 30.0;  // step 3: how far Y pulls close
+const float Y_BACK_MM      = 10.0;  // step 3: then Y moves back far this far
+const unsigned long Y_BACK_AFTER_MS = 3000;  // Y moves back this long after keys start retracting
+
+const float PUSH_SPEED     = 3.0;   // mm/s, keys pushing in
+const float PULL_SPEED     = 2.0;   // mm/s, Y pulling close (slow = more force)
+const float Y_BACK_SPEED   = 3.0;   // mm/s, Y moving back far
+const float RETRACT_SPEED  = 9.0;   // mm/s, keys pulling back out of the injector
+const float RETRACT_RAMP_MM = 1.0;  // short ramp so the short pull-out actually reaches full speed
+const float PULL_RAMP_MM   = 0.5;   // short ramp so Y gets up to pulling speed fast
+const unsigned long KEY_OUT_DELAY_MS = 1500;  // keys start pulling out this many ms after Y starts pulling (0 = same time)
+const float RESET_SPEED    = 3.0;   // mm/s, Y returning to its rest spot
+const float HOME_SPEED     = 15.0;   // mm/s, keys moving to their start spot (hold green, or after a stop)
+
+// Smooth start and stop so the motors do not stall
+const float START_SPEED    = 0.5;   // mm/s at the very start and end of each move
+const float RAMP_MM        = 3.0;   // mm spent speeding up and slowing down
+
+// Directions (same on all three stages). Swap if a stage goes the wrong way.
+const int CLOSE = HIGH;
+const int FAR   = LOW;
+
+// ---------------- CNC Shield V3 pins (do not change) ----------------
+const int X_STEP = 2, Y_STEP = 3, Z_STEP = 4;
+const int X_DIR  = 5, Y_DIR  = 6, Z_DIR  = 7;
+const int ENABLE_PIN = 8;   // LOW = motors on
+const int BUTTON     = 9;   // green start button, X- endstop pins
+const int STOP_BUTTON = 10; // red stop button, Y- endstop pins
+
+// Positions in mm, measured from each stage's close end
+// Positions are counted step by step, so they stay right even after a stop
+long keySteps  = (long)(KEY_REST_MM * STEPS_PER_MM);                 // Z key position (X is this plus its offset)
+long xOffsetSteps = (long)(X_OFFSET_MM * STEPS_PER_MM);              // how far X is ahead of Z right now
+long pullSteps = (long)((TRACK_MM - Y_START_GAP_MM) * STEPS_PER_MM); // Y at its rest spot
+int  keyDirSign = 1, pullDirSign = 1;   // +1 = moving far, -1 = moving close
+float keyPos()  { return keySteps  / STEPS_PER_MM; }
+float pullPos() { return pullSteps / STEPS_PER_MM; }
+bool  stopped = false;      // set by the emergency stop
+
+// Emergency stop: red button, or type s in the Serial Monitor
+void checkStop() {
+  if (digitalRead(STOP_BUTTON) == LOW) stopped = true;
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 's' || c == 'S') stopped = true;
+  }
+  // Motors stay powered and hold position, so the code still knows where everything is
+}
+
+void waitMicros(unsigned long us) {
+  if (us > 16000) { delay(us / 1000); delayMicroseconds(us % 1000); }
+  else delayMicroseconds(us);
+}
+
+// Time between steps, with a smooth ramp at both ends of a move
+unsigned long stepInterval(long done, long total, float speed, float rampMM = RAMP_MM) {
+  long rampSteps = (long)(rampMM * STEPS_PER_MM);
+  if (rampSteps < 1) rampSteps = 1;
+  long fromEdge = min(done, total - 1 - done);
+  float frac = (float)fromEdge / rampSteps;
+  if (frac > 1.0) frac = 1.0;
+  float v = START_SPEED + (speed - START_SPEED) * frac;
+  return (unsigned long)(1000000.0 / (v * STEPS_PER_MM));
+}
+
+void pulseKeys() {
+  digitalWrite(X_STEP, HIGH); digitalWrite(Z_STEP, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(X_STEP, LOW);  digitalWrite(Z_STEP, LOW);
+  keySteps += keyDirSign;
+}
+
+void pulseXOnly() {
+  digitalWrite(X_STEP, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(X_STEP, LOW);
+  xOffsetSteps += keyDirSign;
+}
+
+void pulsePull() {
+  digitalWrite(Y_STEP, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(Y_STEP, LOW);
+  pullSteps += pullDirSign;
+}
+
+void setKeyDir(int dir) { keyDirSign = (dir == FAR) ? 1 : -1; digitalWrite(X_DIR, dir); digitalWrite(Z_DIR, dir); delayMicroseconds(5); }
+void setPullDir(int dir) { pullDirSign = (dir == FAR) ? 1 : -1; digitalWrite(Y_DIR, dir); delayMicroseconds(5); }
+
+// Moves both keys together (positive mm = far, negative = close)
+void moveKeys(float mm, float speed) {
+  if (mm == 0) return;
+  setKeyDir(mm > 0 ? FAR : CLOSE);
+  long steps = (long)(fabs(mm) * STEPS_PER_MM);
+  for (long i = 0; i < steps; i++) {
+    checkStop();
+    if (stopped) return;
+    unsigned long t = stepInterval(i, steps, speed);
+    pulseKeys();
+    waitMicros(t - 5);
+  }
+}
+
+// Moves only the X key, to set its offset from Z (positive mm = far)
+void moveXOnly(float mm, float speed) {
+  if (mm == 0) return;
+  setKeyDir(mm > 0 ? FAR : CLOSE);
+  long steps = (long)(fabs(mm) * STEPS_PER_MM);
+  for (long i = 0; i < steps; i++) {
+    checkStop();
+    if (stopped) return;
+    unsigned long t = stepInterval(i, steps, speed);
+    pulseXOnly();
+    waitMicros(t - 5);
+  }
+}
+
+// Moves the pull stage (positive mm = far, negative = close)
+void movePull(float mm, float speed) {
+  if (mm == 0) return;
+  setPullDir(mm > 0 ? FAR : CLOSE);
+  long steps = (long)(fabs(mm) * STEPS_PER_MM);
+  for (long i = 0; i < steps; i++) {
+    checkStop();
+    if (stopped) return;
+    unsigned long t = stepInterval(i, steps, speed);
+    pulsePull();
+    waitMicros(t - 5);
+  }
+}
+
+// Y starts pulling apart first. KEY_OUT_DELAY_MS later, the keys start pulling out
+// while Y keeps pulling. Y then moves back far once the delay has passed and its pull is done.
+void pullWhileKeysRetract() {
+  setPullDir(CLOSE);
+  setKeyDir(CLOSE);
+
+  long pTotal = (long)(PULL_MM * STEPS_PER_MM), pDone = 0;
+  float pSpeed = PULL_SPEED;
+  int yPhase = 0;  // 0 = pulling close, 1 = waiting, 2 = moving back far, 3 = done
+
+  long kTotal = keySteps - (long)(KEY_REST_MM * STEPS_PER_MM), kDone = 0;
+  if (kTotal < 0) kTotal = 0;
+
+  unsigned long start   = micros();
+  unsigned long kStart  = start + KEY_OUT_DELAY_MS * 1000UL;   // keys wait for Y to get going
+  unsigned long pNext   = start;
+  unsigned long kNext   = kStart;
+
+  while (yPhase < 3 || kDone < kTotal) {
+    checkStop();
+    if (stopped) return;
+    unsigned long now = micros();
+
+    // Keys retracting to the close end
+    if (kDone < kTotal && (long)(now - kNext) >= 0) {
+      pulseKeys();
+      kNext = now + stepInterval(kDone, kTotal, RETRACT_SPEED, RETRACT_RAMP_MM);
+      kDone++;
+    }
+
+    // Y: pull close, wait, then move back far
+    if (yPhase == 0 && (long)(now - pNext) >= 0) {
+      pulsePull();
+      pNext = now + stepInterval(pDone, pTotal, pSpeed, PULL_RAMP_MM);
+      pDone++;
+      if (pDone >= pTotal) yPhase = 1;
+    } else if (yPhase == 1) {
+      if ((long)(now - (kStart + Y_BACK_AFTER_MS * 1000UL)) >= 0) {
+        setPullDir(FAR);
+        pTotal = (long)(Y_BACK_MM * STEPS_PER_MM);
+        pDone = 0;
+        pSpeed = Y_BACK_SPEED;
+        pNext = micros() + 20000UL;   // short pause before reversing
+        yPhase = 2;
+      }
+    } else if (yPhase == 2 && (long)(now - pNext) >= 0) {
+      pulsePull();
+      pNext = now + stepInterval(pDone, pTotal, pSpeed);
+      pDone++;
+      if (pDone >= pTotal) yPhase = 3;
+    }
+  }
+}
+
+void runProcedure() {
+  Serial.println("1. Keys pushing in");
+  moveKeys(KEY_PUSH_TO_MM - keyPos(), PUSH_SPEED);
+
+  if (stopped) return;
+  Serial.println("2. Y pulling while keys retract, then Y moves back");
+  pullWhileKeysRetract();
+  if (stopped) return;
+
+  Serial.println("3. Waiting for the tab to be pulled");
+  unsigned long waitStart = millis();
+  while (millis() - waitStart < TAB_WAIT_MS) {
+    checkStop();
+    if (stopped) return;
+  }
+
+  Serial.println("4. Y returning to its rest spot");
+  movePull((TRACK_MM - Y_START_GAP_MM) - pullPos(), RESET_SPEED);
+  if (stopped) return;
+
+  Serial.println("Done. Ready for the next one.");
+}
+
+void setup() {
+  pinMode(X_STEP, OUTPUT); pinMode(Y_STEP, OUTPUT); pinMode(Z_STEP, OUTPUT);
+  pinMode(X_DIR, OUTPUT);  pinMode(Y_DIR, OUTPUT);  pinMode(Z_DIR, OUTPUT);
+  pinMode(ENABLE_PIN, OUTPUT);
+  digitalWrite(ENABLE_PIN, LOW);   // motors on and holding position
+  pinMode(BUTTON, INPUT_PULLUP);
+  pinMode(STOP_BUTTON, INPUT_PULLUP);
+  Serial.begin(9600);
+  Serial.println("Ready. Keys and Y at their rest spots. Load the jig, then press green or type g.");
+}
+
+// Sends everything to its rest spot from wherever the code thinks it is
+void returnToRest() {
+  Serial.println("Going to rest positions");
+  moveKeys(KEY_REST_MM - keyPos(), HOME_SPEED);
+  if (stopped) return;
+  moveXOnly(X_OFFSET_MM - xOffsetSteps / STEPS_PER_MM, PUSH_SPEED);   // set X's offset from Z
+  if (stopped) return;
+  movePull((TRACK_MM - Y_START_GAP_MM) - pullPos(), RESET_SPEED);
+  if (stopped) return;
+  Serial.println("At rest. Tap green to run a cycle.");
+}
+
+bool notAtRest = false;   // true after a stop, so the next tap goes to rest first
+
+void loop() {
+  if (stopped) {
+    digitalWrite(ENABLE_PIN, HIGH);   // motors go loose so you can push the stages by hand
+    Serial.println("STOPPED. Motors loose.");
+    Serial.println("Push all three stages to their far ends (away from the motors), then HOLD green 3 s.");
+    while (digitalRead(STOP_BUTTON) == LOW) {}   // wait for red to be released
+    delay(300);
+    while (Serial.available()) Serial.read();
+    stopped = false;
+    notAtRest = true;
+    return;
+  }
+
+  bool tap = false, hold = false;
+  if (digitalRead(BUTTON) == LOW) {
+    delay(30);                                    // debounce
+    unsigned long t0 = millis();
+    while (digitalRead(BUTTON) == LOW) {
+      if (!hold && millis() - t0 >= LONG_PRESS_MS) {
+        hold = true;
+        Serial.println("Hold detected. Let go of green.");
+      }
+    }
+    delay(300);
+    if (!hold) { tap = true; Serial.println("Green tapped"); }
+  }
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'g' || c == 'G') tap = true;
+    if (c == 'h' || c == 'H') hold = true;
+  }
+
+  if (hold) {
+    // All three stages are pushed against their FAR ends (away from the motors)
+    digitalWrite(ENABLE_PIN, LOW);                // motors on
+    delay(300);
+    keySteps  = (long)(TRACK_MM * STEPS_PER_MM);   // keys against their far end
+    xOffsetSteps = 0;                              // X and Z both at the far end, so no offset yet
+    pullSteps = (long)(TRACK_MM * STEPS_PER_MM);   // Y against its far end
+    returnToRest();
+    if (!stopped) notAtRest = false;
+  } else if (tap) {
+    digitalWrite(ENABLE_PIN, LOW);                // motors on
+    delay(100);
+    if (notAtRest) {                              // after a stop, go to rest first
+      returnToRest();
+      if (stopped) return;
+      notAtRest = false;
+    }
+    runProcedure();
+  }
+}
